@@ -34,13 +34,13 @@ export async function runLocalIngest(options: {
   const recovery = options.recovery ?? true;
   const now = Math.floor(Date.now() / 1000);
   const limits = {
-    maxPages: options.maxPages ?? 10,
-    pageSize: options.pageSize ?? 1000,
+    maxPages: options.maxPages ?? 100,
+    pageSize: options.pageSize ?? 100,
     maxRawItems: options.maxRawItems ?? 10000,
     maxProcessedItems: options.maxProcessedItems ?? 10000,
   };
   for (const [name, value] of Object.entries(limits)) {
-    const ceiling = name === 'maxPages' ? 10 : name === 'pageSize' ? 1000 : 10000;
+    const ceiling = name === 'maxPages' || name === 'pageSize' ? 100 : 10000;
     if (!Number.isSafeInteger(value) || value < 1 || value > ceiling) {
       throw new Error(`Invalid local poll limit: ${name}`);
     }

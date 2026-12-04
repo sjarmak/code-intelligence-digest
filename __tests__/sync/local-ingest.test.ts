@@ -44,7 +44,8 @@ describe('local-primary poll evidence', () => {
   let root: string;
   const since = new Date('2026-11-24T10:00:00Z');
   const until = new Date('2026-12-02T10:00:00Z');
-  const item = { id: 'one', category: 'tech_articles', title: 'One' };
+  const item = { id: 'one', category: 'tech_articles', title: 'One',
+    timestampUsec: String(since.getTime() * 1000 + 1) };
   const status = async () => JSON.parse(await readFile(join(root, '.local-state/ingest-status.json'), 'utf8'));
   beforeEach(async () => {
     vi.resetAllMocks();
@@ -90,8 +91,82 @@ describe('local-primary poll evidence', () => {
     expect(JSON.stringify(await status())).not.toContain('private-token');
     fake.fetch.mockResolvedValue({ items: [] });
     await runLocalIngest({ root, recovery: false });
-    expect(fake.fetch.mock.calls[1][1]).toMatchObject({ ot: since.getTime() / 1000, nt: until.getTime() / 1000 });
+    expect(fake.fetch.mock.calls[1][1]).toMatchObject({ ot: since.getTime() / 1000, n: 100 });
+    expect(fake.fetch.mock.calls[1][1].nt).toBeUndefined();
     expect(fake.fetch.mock.calls[1][1].continuation).toBeUndefined();
+  });
+
+  it('filters by source microseconds before expansion, retaining old publications and both window edges', async () => {
+    const lower = since.getTime() * 1000;
+    const upper = until.getTime() * 1000;
+    const rows = [lower - 1, lower, lower + 1, upper - 1, upper, upper + 1].map((time, index) => ({
+      ...item, id: String(index), timestampUsec: String(time), published: 1,
+    }));
+    fake.fetch.mockResolvedValue({ items: rows });
+    await runLocalIngest({ root, since, until });
+    expect(fake.save.mock.calls.flat(2)).toEqual(rows.slice(2, 5));
+    expect(fake.normalize.mock.calls[0][0]).toEqual(rows.slice(2, 5));
+    expect(await status()).toMatchObject({ status: 'complete', rawItemsFetched: 6, processedItems: 3 });
+  });
+
+  it.each([undefined, null, '', ' ', 'bad', '1.5', '1e15', '-1', '0', 1796000000000000,
+    '9007199254740992'])('fails closed on invalid source timestamp %s without saving a partial page', async (timestampUsec) => {
+    fake.fetch.mockResolvedValue({ items: [item, { ...item, id: 'invalid', timestampUsec }] });
+    await runLocalIngest({ root, since, until });
+    expect(await status()).toMatchObject({ status: 'failed', rawItemsFetched: 2, processedItems: 0 });
+    expect(fake.save).not.toHaveBeenCalled();
+    expect(fake.normalize).not.toHaveBeenCalled();
+  });
+
+  it('continues through out-of-window pages and counts them against the raw cap', async () => {
+    fake.fetch.mockResolvedValueOnce({
+      items: [{ ...item, timestampUsec: String(until.getTime() * 1000 + 1) }], continuation: 'next',
+    }).mockResolvedValueOnce({ items: [item] });
+    await runLocalIngest({ root, since, until, maxRawItems: 2 });
+    expect(await status()).toMatchObject({ status: 'complete', rawItemsFetched: 2, processedItems: 1 });
+    expect(fake.save.mock.calls.flat(2)).toEqual([item]);
+    expect(fake.fetch.mock.calls[1][1]).toMatchObject({ continuation: 'next', n: 1 });
+  });
+
+  it('does not claim exhaustion when an out-of-window page reaches the raw cap', async () => {
+    fake.fetch.mockResolvedValue({
+      items: [{ ...item, timestampUsec: String(until.getTime() * 1000 + 1) }], continuation: 'next',
+    });
+    await runLocalIngest({ root, since, until, maxRawItems: 1 });
+    expect(await status()).toMatchObject({ status: 'incomplete', rawItemsFetched: 1, processedItems: 0 });
+    expect(fake.save).not.toHaveBeenCalled();
+  });
+
+  it('records exhausted out-of-window input as complete, not a zero-raw empty fetch', async () => {
+    fake.fetch.mockResolvedValue({
+      items: [{ ...item, timestampUsec: String(until.getTime() * 1000 + 1) }],
+    });
+    await runLocalIngest({ root, since, until });
+    expect(await status()).toMatchObject({ status: 'complete', rawItemsFetched: 1, processedItems: 0 });
+    expect(fake.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects a page size above the provider maximum before fetching', async () => {
+    await expect(runLocalIngest({ root, since, until, pageSize: 101 })).rejects.toThrow('Invalid local poll limit');
+    expect(fake.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('uses the 100-page default and reports exhaustion honestly (continuation=%s)', async (continues) => {
+    let page = 0;
+    fake.fetch.mockImplementation(async () => {
+      page++;
+      return { items: [item], continuation: page < 100 || continues ? 'next' : undefined };
+    });
+    await runLocalIngest({ root, since, until });
+    expect(await status()).toMatchObject({
+      status: continues ? 'incomplete' : 'complete', rawItemsFetched: 100, processedItems: 100,
+    });
+    expect(fake.fetch.mock.calls).toHaveLength(100);
+  });
+
+  it('rejects a page cap above 100 before fetching', async () => {
+    await expect(runLocalIngest({ root, since, until, maxPages: 101 })).rejects.toThrow('Invalid local poll limit');
+    expect(fake.fetch).not.toHaveBeenCalled();
   });
 
   it('refuses a whole expanded page rather than discarding a partial-page remainder', async () => {
@@ -195,7 +270,7 @@ describe('local-primary poll evidence', () => {
     fake.fetch.mockImplementation(async () => {
       page++;
       return {
-        items: Array.from({ length: 1000 }, (_, index) => ({ ...item, id: `${page}-${index}` })),
+        items: Array.from({ length: 1000 }, (_, index) => ({ ...item, id: `${page}-${index}`, timestampUsec: undefined })),
         continuation: page < 11 ? `page-${page + 1}` : undefined,
       };
     });

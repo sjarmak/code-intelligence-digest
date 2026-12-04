@@ -426,17 +426,11 @@ export async function runDailySync(options?: {
       );
 
       try {
-        // Fetch batch - use `ot` for server-side filtering (only items NEWER than timestamp)
-        // Note: Inoreader's naming is counterintuitive:
-        //   - `ot` = "older than" = exclude items older than this = return items PUBLISHED AFTER this time
-        //   - `nt` = "newer than" = exclude items newer than this = return items PUBLISHED BEFORE this time
-        // We want items NEWER than syncSinceTimestamp, so we use `ot`
         const requestedSize = Math.min(options?.pageSize ?? STREAM_PAGE_SIZE, remainingRaw);
         const response = await client.getStreamContents(allItemsStreamId, {
           n: requestedSize,
           continuation,
           ot: syncSinceTimestamp,
-          nt: options?.window?.until,
         });
 
         callsUsed++;
@@ -456,9 +450,20 @@ export async function runDailySync(options?: {
           break;
         }
 
+        const window = options?.window;
+        const sourceItems = window ? response.items.filter((item) => {
+          const timestamp = item.timestampUsec;
+          const sourceUsec = Number(timestamp);
+          if (typeof timestamp !== "string" || !/^[0-9]+$/.test(timestamp)
+            || !Number.isSafeInteger(sourceUsec) || sourceUsec <= 0) {
+            throw new Error("Invalid source timestampUsec in fixed-window page");
+          }
+          return sourceUsec > window.since * 1_000_000 && sourceUsec <= window.until * 1_000_000;
+        }) : response.items;
+
         // Check for unknown feeds on first batch - auto-refresh cache if new subscriptions detected
         if (batchNumber === 1 && !options?.sourceOnly) {
-          const streamIds = response.items
+          const streamIds = sourceItems
             .map((item) => item.origin?.streamId)
             .filter((id): id is string => !!id);
           const uniqueStreamIds = [...new Set(streamIds)];
@@ -492,7 +497,7 @@ export async function runDailySync(options?: {
         }
 
         // Normalize, decompose newsletters, and categorize
-        let items = await normalizeItems(response.items, { networkEnrichment: !options?.sourceOnly });
+        let items = await normalizeItems(sourceItems, { networkEnrichment: !options?.sourceOnly });
         items = decomposeFeedItems(items);
         items = categorizeItems(items);
         if (processedItems + items.length > (options?.maxProcessedItems ?? Infinity)) {
@@ -503,10 +508,6 @@ export async function runDailySync(options?: {
             error: "Expanded page exceeds processed-item limit" };
         }
 
-        // Server-side `ot` filter + DB deduplication (ON CONFLICT) handle filtering.
-        // No client-side timestamp filter needed — it previously caused items to be
-        // silently discarded when crawlTimeMsec diverged from the DB created_at used
-        // to compute the sync window.
         logger.info(
           `[DAILY-SYNC] Batch ${batchNumber}: ${response.items.length} raw -> ${items.length} processed items`,
         );
