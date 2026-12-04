@@ -83,6 +83,8 @@ export interface FetchStreamOptions {
 export class InoreaderClient {
   private accessToken: string | null = null;
 
+  constructor(private readonly strictPersistence = false) {}
+
   private async getAccessToken(): Promise<string> {
     if (this.accessToken) {
       return this.accessToken;
@@ -106,6 +108,7 @@ export class InoreaderClient {
         storedRefreshToken = envRefreshToken;
       }
     } catch (dbError) {
+      if (this.strictPersistence) throw dbError;
       logger.warn("[INOREADER-AUTH] DB lookup failed, falling back to env var", {
         error: dbError instanceof Error ? dbError.message : String(dbError),
       });
@@ -146,7 +149,6 @@ export class InoreaderClient {
       }
 
       const data = (await response.json()) as InoreaderTokenResponse;
-      this.accessToken = data.access_token;
 
       if (data.refresh_token && data.refresh_token !== refreshToken) {
         try {
@@ -157,9 +159,11 @@ export class InoreaderClient {
             "[INOREADER-AUTH] CRITICAL: failed to persist rotated refresh token — next refresh will fail",
             writeError,
           );
+          if (this.strictPersistence) throw writeError;
         }
       }
 
+      this.accessToken = data.access_token;
       return this.accessToken;
     } catch (error) {
       logger.error("Error refreshing Inoreader token", error);
@@ -369,6 +373,6 @@ export class InoreaderClient {
   }
 }
 
-export function createInoreaderClient(): InoreaderClient {
-  return new InoreaderClient();
+export function createInoreaderClient(strictPersistence = false): InoreaderClient {
+  return new InoreaderClient(strictPersistence);
 }

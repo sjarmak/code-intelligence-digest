@@ -75,6 +75,7 @@ AGENTS.md
 # local database and cache
 .data/
 .cache/
+.local-state/
 
 # IDE
 .vscode/

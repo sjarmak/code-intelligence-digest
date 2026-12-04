@@ -157,9 +157,11 @@ async function fetchArxivPublicationDate(url: string): Promise<Date | null> {
 /**
  * Normalize a raw Inoreader article to FeedItem
  */
-export async function normalizeItem(raw: InoreaderArticle): Promise<FeedItem> {
+export async function normalizeItem(raw: InoreaderArticle, options?: { networkEnrichment?: boolean }): Promise<FeedItem> {
   const streamId = raw.origin?.streamId;
-  const feedConfig = await getFeedConfig(streamId);
+  // Recovery uses labels/origin already in the payload, never a cache miss's
+  // subscription fetch or per-item arXiv enrichment.
+  const feedConfig = options?.networkEnrichment === false ? undefined : await getFeedConfig(streamId);
 
   // Extract canonical URL, with fallback to alternate, then HTML extraction
   // Never use Inoreader URLs
@@ -180,7 +182,7 @@ export async function normalizeItem(raw: InoreaderArticle): Promise<FeedItem> {
   // For arXiv papers, try to get the actual publication date from arXiv API
   // Inoreader's `published` field reflects when the feed was updated, not the paper's revision date
   let publishedAt = new Date(raw.published * 1000);
-  if (url && url.includes("arxiv")) {
+  if (options?.networkEnrichment !== false && url && url.includes("arxiv")) {
     const arxivDate = await fetchArxivPublicationDate(url);
     if (arxivDate) {
       publishedAt = arxivDate;
@@ -290,6 +292,6 @@ export async function normalizeItem(raw: InoreaderArticle): Promise<FeedItem> {
 /**
  * Normalize a batch of raw Inoreader articles
  */
-export async function normalizeItems(articles: InoreaderArticle[]): Promise<FeedItem[]> {
-  return Promise.all(articles.map(normalizeItem));
+export async function normalizeItems(articles: InoreaderArticle[], options?: { networkEnrichment?: boolean }): Promise<FeedItem[]> {
+  return Promise.all(articles.map((article) => normalizeItem(article, options)));
 }

@@ -77,15 +77,16 @@ export function getDatabaseUrl(): string | undefined {
 
 /**
  * Get or create the database client
+ * Dedicated source recovery uses the existing schema, without automatic migrations.
  */
-export async function getDbClient(): Promise<DatabaseClient> {
+export async function getDbClient(options?: { skipMigrations?: boolean }): Promise<DatabaseClient> {
   if (clientInstance) {
     return clientInstance;
   }
 
   detectDriver();
   clientInstance = await createPostgresClient();
-  await ensurePostgresUserIdColumns(clientInstance);
+  if (!options?.skipMigrations) await ensurePostgresUserIdColumns(clientInstance);
 
   logger.info(`Database initialized with postgres driver`);
   return clientInstance;

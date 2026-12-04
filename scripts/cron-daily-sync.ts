@@ -31,6 +31,7 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
 
 import { initializeDatabase } from '../src/lib/db/index';
 import { runDailySync } from '../src/lib/sync/daily-sync';
+import { runLocalIngest } from '../src/lib/sync/local-ingest';
 import { loadItemsByCategory } from '../src/lib/db/items';
 import { getEmbeddingsBatch } from '../src/lib/db/embeddings';
 import { generateEmbeddingsBatch } from '../src/lib/embeddings/generate';
@@ -308,32 +309,24 @@ async function main() {
     const gate = shouldRunCronNow(now);
     if (!gate.shouldRun) {
       logger.info(`⏭️  Skipping cron run: ${gate.reason}`);
+      if (process.env.USE_LOCAL_DB === 'true') {
+        await runLocalIngest({ recovery: false, skipped: true });
+      }
       return;
     }
 
     logger.info(`⏱️  Running cron: ${gate.reason}`);
 
-    // Step 1: Initialize database
-    logger.info('\n📦 Initializing database...');
-    await initializeDatabase();
-    logger.info('✅ Database initialized');
-
-    // A previously-paused sync resumes from its persisted continuation token
-    // inside runDailySync. We intentionally do NOT clear it here: clearing would
-    // discard the continuation and restart pagination from page 1 (bd-kc1).
-    // Retry timing is now governed by the sync circuit breaker
-    // (src/lib/sync/sync-backoff), which backs off and auto-recovers.
-    const { loadSyncState } = await import('../src/lib/sync/daily-sync');
-    const existingState = await loadSyncState();
-    if (existingState?.status === 'paused') {
-      logger.warn(`⚠️  Previous sync was paused: ${existingState.error}`);
-      logger.info(`🔄 Will resume from saved continuation token (no page-1 restart).`);
-    }
-
-    // Step 2: Run hourly sync (fetches last 4 hours)
-    // The sync will automatically detect and resume paused state if it exists
+    // Local polls publish running before initialization/fetch and replay any
+    // incomplete fixed window. The legacy non-local path keeps its DB cursor.
     logger.info('\n🔄 Running hourly sync...');
-    const syncResult = await runDailySync();
+    let syncResult;
+    if (process.env.USE_LOCAL_DB === 'true') {
+      syncResult = await runLocalIngest({ recovery: false });
+    } else {
+      await initializeDatabase();
+      syncResult = await runDailySync();
+    }
 
     stats.sync = {
       success: syncResult.success,

@@ -153,6 +153,13 @@ export async function clearSyncState(): Promise<void> {
 export async function runDailySync(options?: {
   lookbackDays?: number;
   forceLookback?: boolean;
+  window?: { since: number; until: number };
+  maxPages?: number;
+  pageSize?: number;
+  maxRawItems?: number;
+  maxProcessedItems?: number;
+  sourceOnly?: boolean;
+  strictPersistence?: boolean;
 }): Promise<{
   success: boolean;
   itemsAdded: number;
@@ -161,11 +168,17 @@ export async function runDailySync(options?: {
   resumed: boolean;
   paused: boolean;
   error?: string;
+  rawItemsFetched?: number;
+  processedItems?: number;
+  exhausted?: boolean;
+  incomplete?: boolean;
 }> {
   logger.info("[DAILY-SYNC] Starting daily sync (fetch newer items)");
 
-  const client = createInoreaderClient();
+  const client = createInoreaderClient(options?.strictPersistence);
   let totalItemsAdded = 0;
+  let rawItemsFetched = 0;
+  let processedItems = 0;
   let callsUsed = 0; // Tracked locally and in database budget
   const categoriesProcessed: Category[] = [];
   const isCatchup = !!options?.lookbackDays;
@@ -173,7 +186,9 @@ export async function runDailySync(options?: {
   const forceLookback = options?.forceLookback ?? false;
 
   // Load existing state (if resuming)
-  const existingState = await loadSyncState();
+  // Explicit local polls always replay their fixed window from page one. A
+  // legacy continuation has no source/window binding and cannot prove coverage.
+  const existingState = options?.window ? null : await loadSyncState();
   const resumed = !!existingState && existingState.status === "paused";
   let continuation = existingState?.continuation_token || undefined;
 
@@ -184,7 +199,7 @@ export async function runDailySync(options?: {
     // Sync research from ADS instead of Inoreader
     const adsToken = process.env.ADS_API_TOKEN;
 
-    if (adsToken) {
+    if (adsToken && !options?.sourceOnly) {
       try {
         logger.info("[DAILY-SYNC] Syncing research papers from ADS...");
         const researchResult = await syncResearchFromADS(adsToken);
@@ -286,13 +301,15 @@ export async function runDailySync(options?: {
         // window elapses (no manual clear required).
         await recordSyncFailure(SYNC_ID, `user-info: ${errorMsg}`);
         logger.error(`[DAILY-SYNC] Permanent error, backing off sync: ${errorMsg}`);
-        await saveSyncState({
-          continuationToken: continuation,
-          itemsProcessed: totalItemsAdded,
-          callsUsed,
-          status: "paused",
-          error: `Failed to fetch user info: ${errorMsg}. Backing off; will retry automatically.`,
-        });
+        if (!options?.window) {
+          await saveSyncState({
+            continuationToken: continuation,
+            itemsProcessed: totalItemsAdded,
+            callsUsed,
+            status: "paused",
+            error: `Failed to fetch user info: ${errorMsg}. Backing off; will retry automatically.`,
+          });
+        }
         return {
           success: false,
           itemsAdded: totalItemsAdded,
@@ -314,13 +331,16 @@ export async function runDailySync(options?: {
     let reason: string;
 
     // Get newest item timestamp first - used in both modes
-    const newestItemTimestamp = await getNewestItemTimestamp();
+    const newestItemTimestamp = options?.window ? null : await getNewestItemTimestamp();
     const DEFAULT_WINDOW_HOURS = 4;
     const defaultTimestamp = Math.floor(
       (Date.now() - DEFAULT_WINDOW_HOURS * 60 * 60 * 1000) / 1000,
     );
 
-    if (isCatchup && lookbackDays) {
+    if (options?.window) {
+      syncSinceTimestamp = options.window.since;
+      reason = "explicit bounded source window";
+    } else if (isCatchup && lookbackDays) {
       // Catch-up mode: SMART catch-up that avoids re-fetching existing items
       // Only go back further than newestItemTimestamp if there's actually a gap
       // Unless forceLookback=true, which bypasses the optimization (for re-categorizing)
@@ -392,6 +412,13 @@ export async function runDailySync(options?: {
     const scoringDegradations: DegradationSummary[] = [];
 
     while (hasMoreItems) {
+      const remainingRaw = (options?.maxRawItems ?? Infinity) - rawItemsFetched;
+      if (batchNumber >= (options?.maxPages ?? Infinity) || remainingRaw <= 0) {
+        return { success: false, itemsAdded: totalItemsAdded + researchItemsAdded,
+          apiCallsUsed: callsUsed, categoriesProcessed, resumed, paused: false,
+          rawItemsFetched, processedItems, exhausted: false, incomplete: true,
+          error: "Source pagination limit reached before exhaustion" };
+      }
       batchNumber++;
 
       logger.debug(
@@ -404,23 +431,33 @@ export async function runDailySync(options?: {
         //   - `ot` = "older than" = exclude items older than this = return items PUBLISHED AFTER this time
         //   - `nt` = "newer than" = exclude items newer than this = return items PUBLISHED BEFORE this time
         // We want items NEWER than syncSinceTimestamp, so we use `ot`
+        const requestedSize = Math.min(options?.pageSize ?? STREAM_PAGE_SIZE, remainingRaw);
         const response = await client.getStreamContents(allItemsStreamId, {
-          n: STREAM_PAGE_SIZE,
+          n: requestedSize,
           continuation,
           ot: syncSinceTimestamp,
+          nt: options?.window?.until,
         });
 
         callsUsed++;
         await incrementApiCalls(1);
 
-        if (!response.items || response.items.length === 0) {
+        rawItemsFetched += response.items.length;
+        if (((options?.pageSize !== undefined || options?.maxRawItems !== undefined) && response.items.length > requestedSize)
+          || rawItemsFetched > (options?.maxRawItems ?? Infinity)) {
+          return { success: false, itemsAdded: totalItemsAdded + researchItemsAdded,
+            apiCallsUsed: callsUsed, categoriesProcessed, resumed, paused: false,
+            rawItemsFetched, processedItems, exhausted: false, incomplete: true,
+            error: "Source exceeded requested raw-item limit" };
+        }
+        if (response.items.length === 0 && !response.continuation) {
           logger.info("[DAILY-SYNC] No more items to fetch (empty response)");
           hasMoreItems = false;
           break;
         }
 
         // Check for unknown feeds on first batch - auto-refresh cache if new subscriptions detected
-        if (batchNumber === 1) {
+        if (batchNumber === 1 && !options?.sourceOnly) {
           const streamIds = response.items
             .map((item) => item.origin?.streamId)
             .filter((id): id is string => !!id);
@@ -455,9 +492,16 @@ export async function runDailySync(options?: {
         }
 
         // Normalize, decompose newsletters, and categorize
-        let items = await normalizeItems(response.items);
+        let items = await normalizeItems(response.items, { networkEnrichment: !options?.sourceOnly });
         items = decomposeFeedItems(items);
         items = categorizeItems(items);
+        if (processedItems + items.length > (options?.maxProcessedItems ?? Infinity)) {
+          // Never save a sliced page or advance past its unsaved remainder.
+          return { success: false, itemsAdded: totalItemsAdded + researchItemsAdded,
+            apiCallsUsed: callsUsed, categoriesProcessed, resumed, paused: false,
+            rawItemsFetched, processedItems, exhausted: false, incomplete: true,
+            error: "Expanded page exceeds processed-item limit" };
+        }
 
         // Server-side `ot` filter + DB deduplication (ON CONFLICT) handle filtering.
         // No client-side timestamp filter needed — it previously caused items to be
@@ -485,10 +529,11 @@ export async function runDailySync(options?: {
               logger.debug(
                 `[DAILY-SYNC] Batch ${batchNumber}: scoring ${categoryItems.length} items immediately after save...`,
               );
-              const batchScoreResult =
-                await computeAndSaveScoresForItems(categoryItems);
-              totalScoresComputed += batchScoreResult.totalScored;
-              scoringDegradations.push(batchScoreResult.degradation);
+              if (!options?.sourceOnly) {
+                const batchScoreResult = await computeAndSaveScoresForItems(categoryItems);
+                totalScoresComputed += batchScoreResult.totalScored;
+                scoringDegradations.push(batchScoreResult.degradation);
+              }
             } catch (scoreError) {
               logger.error(
                 `[DAILY-SYNC] Batch ${batchNumber}: Failed to score items (will retry at end)`,
@@ -498,17 +543,21 @@ export async function runDailySync(options?: {
             }
           } catch (error) {
             logger.error(`[DAILY-SYNC] Failed to save ${category}`, error);
+            if (options?.strictPersistence) throw error;
           }
         }
+        processedItems += items.length;
 
         // Save progress
         continuation = response.continuation || undefined;
-        await saveSyncState({
-          continuationToken: continuation,
-          itemsProcessed: totalItemsAdded,
-          callsUsed,
-          status: continuation ? "in_progress" : "completed",
-        });
+        if (!options?.window) {
+          await saveSyncState({
+            continuationToken: continuation,
+            itemsProcessed: totalItemsAdded,
+            callsUsed,
+            status: continuation ? "in_progress" : "completed",
+          });
+        }
 
         hasMoreItems = !!continuation && continuation.length > 0;
       } catch (error) {
@@ -532,7 +581,7 @@ export async function runDailySync(options?: {
           );
 
           // Persist the continuation token so the next run resumes mid-stream.
-          if (continuation) {
+          if (continuation && !options?.window) {
             await saveSyncState({
               continuationToken: continuation,
               itemsProcessed: totalItemsAdded,
@@ -585,7 +634,7 @@ export async function runDailySync(options?: {
 
     // Sync completed: close the circuit breaker and clear continuation state.
     await resetSyncBackoff(SYNC_ID);
-    await clearSyncState();
+    if (!options?.window) await clearSyncState();
 
     const avgItemsPerCall =
       totalItemsAdded > 0 ? (totalItemsAdded / callsUsed).toFixed(1) : "0";
@@ -616,6 +665,9 @@ export async function runDailySync(options?: {
       categoriesProcessed,
       resumed,
       paused: false,
+      rawItemsFetched,
+      processedItems,
+      exhausted: true,
     };
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error);
@@ -632,13 +684,15 @@ export async function runDailySync(options?: {
     // Record the failure so the circuit breaker backs off; the persisted
     // continuation token (saved below) lets the next run resume mid-stream.
     await recordSyncFailure(SYNC_ID, isRateLimit ? "429 (unhandled)" : errorMsg);
-    await saveSyncState({
-      continuationToken: continuation,
-      itemsProcessed: totalItemsAdded,
-      callsUsed,
-      status: "paused",
-      error: pauseError,
-    });
+    if (!options?.window) {
+      await saveSyncState({
+        continuationToken: continuation,
+        itemsProcessed: totalItemsAdded,
+        callsUsed,
+        status: "paused",
+        error: pauseError,
+      });
+    }
 
     logger.error("[DAILY-SYNC] Sync failed", error);
 
@@ -650,6 +704,9 @@ export async function runDailySync(options?: {
       resumed,
       paused: isRateLimit,
       error: pauseError,
+      rawItemsFetched,
+      processedItems,
+      exhausted: false,
     };
   }
 }

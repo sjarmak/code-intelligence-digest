@@ -179,4 +179,21 @@ describe('InoreaderClient token rotation (bd-mp5)', () => {
     await expect(getAccessToken(new InoreaderClient())).rejects.toThrow(/No Inoreader refresh token/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('stops a strict source poll before fetching items when rotated-token persistence fails', async () => {
+    getStoredMock.mockResolvedValue('old-test-token');
+    storeMock.mockRejectedValue(new Error('write failed'));
+    fetchMock.mockResolvedValue(mockResponse({ ok: true, body: tokenBody({ refresh_token: 'rotated-test-token' }) }));
+
+    await expect(new InoreaderClient(true).getStreamContents('test-stream')).rejects.toThrow('write failed');
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/oauth2/token']);
+  });
+
+  it('does not mask a strict source poll database failure with the environment token', async () => {
+    getStoredMock.mockRejectedValue(new Error('storage failed'));
+    process.env.INOREADER_REFRESH_TOKEN = 'test-env-token';
+
+    await expect(new InoreaderClient(true).getStreamContents('test-stream')).rejects.toThrow('storage failed');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
