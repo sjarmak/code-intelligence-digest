@@ -1,0 +1,14 @@
+[Unit]
+Description=Code Intelligence Digest — bounded source-only local ingestion
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/ds/projects/code-intelligence-digest
+Environment=PATH=/home/ds/.nvm/versions/node/v22.22.2/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/ds/.nvm/versions/node/v22.22.2/bin/node /home/ds/projects/code-intelligence-digest/node_modules/tsx/dist/cli.mjs /home/ds/projects/code-intelligence-digest/scripts/recover-local-ingest.ts
+TimeoutStartSec=1800
+TimeoutStopSec=30
+KillMode=control-group
+Nice=10

@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily trigger for bounded source-only Code Intelligence Digest ingestion
+
+[Timer]
+Unit=code-intel-source-only.service
+OnCalendar=*-*-* 04:00:00 America/New_York
+RandomizedDelaySec=300
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
